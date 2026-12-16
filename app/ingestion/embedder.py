@@ -32,9 +32,15 @@ _client: OpenAI | None = None
 
 def _get_client() -> OpenAI:
     global _client
+    settings = get_settings()
+    api_key = settings.openai_api_key.strip()
+    if not api_key or api_key == "sk-proj-your-key-here":
+        raise ValueError(
+            "OPENAI_API_KEY is missing or still set to the placeholder value. "
+            "Set a valid OPENAI_API_KEY in your .env file."
+        )
     if _client is None:
-        settings = get_settings()
-        _client = OpenAI(api_key=settings.openai_api_key)
+        _client = OpenAI(api_key=api_key)
         logger.debug("OpenAI client initialised (model=%s)", settings.openai_embed_model)
     return _client
 
@@ -43,8 +49,9 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
     """
     Embed a list of strings using the configured OpenAI embedding model.
 
+    Automatically batches requests according to ``settings.embed_batch_size``
+    so large documents do not exceed OpenAI API token/item limits.
     Returns an empty list when *texts* is empty (FIX B-04).
-    Raises on API errors so the Inngest step can surface them cleanly.
     """
     # FIX B-04: guard against empty input — was crashing the Inngest step.
     if not texts:
@@ -53,28 +60,31 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
 
     settings = get_settings()
     client = _get_client()
+    batch_size = max(1, settings.embed_batch_size)
 
     logger.info(
-        "Embedding %d text(s) with %s (dim=%d)",
+        "Embedding %d text(s) with %s (dim=%d, batch_size=%d)",
         len(texts),
         settings.openai_embed_model,
         settings.openai_embed_dim,
+        batch_size,
     )
 
-    try:
-        response = client.embeddings.create(
-            model=settings.openai_embed_model,
-            input=texts,
-            # Always pass dimensions= so the actual output matches
-            # whatever openai_embed_dim is configured to.
-            # This was the root of B-02: without this the API silently
-            # returned 1536-dim vectors into a 3072-dim collection.
-            dimensions=settings.openai_embed_dim,
-        )
-    except Exception as exc:
-        logger.error("OpenAI embedding failed: %s", exc)
-        raise
+    embeddings: list[list[float]] = []
+    for start in range(0, len(texts), batch_size):
+        batch = texts[start : start + batch_size]
+        try:
+            response = client.embeddings.create(
+                model=settings.openai_embed_model,
+                input=batch,
+                # Always pass dimensions= so the actual output matches
+                # whatever openai_embed_dim is configured to.
+                dimensions=settings.openai_embed_dim,
+            )
+        except Exception as exc:
+            logger.error("OpenAI embedding failed (batch start=%d): %s", start, exc)
+            raise
+        embeddings.extend(item.embedding for item in response.data)
 
-    embeddings = [item.embedding for item in response.data]
     logger.info("Embedding complete — received %d vector(s)", len(embeddings))
     return embeddings

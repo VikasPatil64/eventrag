@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     # MUST be identical in both main.py and streamlit_app.py.
     inngest_app_id: str = "rag-app"
     inngest_dev_server_url: str = "http://127.0.0.1:8288"
+    inngest_is_production: bool = False
+
+    # ── Backend API ────────────────────────────────────────────────────────
+    api_base_url: str = "http://localhost:8000"
 
     # ── OpenAI ─────────────────────────────────────────────────────────────
     openai_api_key: str = ""
@@ -34,6 +38,7 @@ class Settings(BaseSettings):
     openai_embed_model: str = "text-embedding-3-large"
     openai_embed_dim: int = 1536
     openai_llm_model: str = "gpt-4o-mini"
+    embed_batch_size: int = 64
 
     # ── Qdrant ─────────────────────────────────────────────────────────────
     qdrant_url: str = "http://localhost:6333"
@@ -41,9 +46,12 @@ class Settings(BaseSettings):
     # Minimum cosine similarity to include a result (0.0 = no filter).
     # 0.3 is a safe starting point — raise to 0.5 for stricter retrieval.
     qdrant_score_threshold: float = 0.3
+    # Safety guard: never drop existing vectors silently on dim mismatch unless enabled.
+    qdrant_recreate_on_dim_mismatch: bool = False
 
     # ── Upload ─────────────────────────────────────────────────────────────
     upload_dir: str = "uploads"
+    max_upload_size_mb: int = 50
 
     # ── Chunking ───────────────────────────────────────────────────────────
     chunk_size: int = 1024
