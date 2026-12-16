@@ -222,10 +222,10 @@ with st.sidebar:
                         st.error(f"Delete failed: {exc}")
 
     st.divider()
-    st.caption(f"**Embed model:** `{settings.openai_embed_model}`")
-    st.caption(f"**LLM:** `{settings.openai_llm_model}`")
+    st.caption(f"**Embed:** `{settings.embed_provider}` / `{settings.active_embed_model}`")
+    st.caption(f"**LLM:** `{settings.llm_provider}` / `{settings.active_llm_model}`")
     st.caption(f"**Collection:** `{settings.qdrant_collection}`")
-    st.caption(f"**Embed dim:** `{settings.openai_embed_dim}`")
+    st.caption(f"**Embed dim:** `{settings.active_embed_dim}`")
 
     col1, col2 = st.columns(2)
     if col1.button("🏥 Health"):
@@ -258,7 +258,7 @@ uploaded = st.file_uploader(
     "Choose a PDF file",
     type=["pdf"],
     accept_multiple_files=False,
-    help=f"Max upload size: {settings.max_upload_size_mb} MB.",
+    help=f"The PDF will be chunked, embedded, and stored in Qdrant (max {settings.max_upload_size_mb} MB).",
 )
 
 if uploaded is not None:

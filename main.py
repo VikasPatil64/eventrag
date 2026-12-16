@@ -4,35 +4,9 @@ FastAPI application entry point + Inngest function definitions.
 Run with:
     uvicorn main:app --reload --port 8000
 
-BUG FIXES APPLIED
-─────────────────
-B-01  app_id now sourced from settings.inngest_app_id — single source of
-      truth shared with streamlit_app.py (was "rag-app" in main, "rag_app"
-      in Streamlit → events fired into void).
-
-B-02  Embedding dimension mismatch fixed in app/ingestion/embedder.py.
-      QdrantStorage dim is now driven by settings.openai_embed_dim (1536).
-
-B-05  get_vector_store() singleton used instead of QdrantStorage() per call.
-
-B-09  rag_ingest_pdf now annotated as -> dict (was missing return type,
-      causing PydanticSerializer to behave unpredictably).
-
-B-10  try/except wrapping added inside every step function so that errors
-      surface as clean log messages and properly-failed Inngest steps
-      rather than unhandled exceptions that crash the worker.
-
-B-14  /health endpoint added — checks FastAPI liveness AND Qdrant reachability.
-
-B-15  configure_logging() called at startup; all modules use get_logger().
-
-B-18  rag_query_pdf_ai return type corrected to -> dict (was -> RAGSearchResult
-      which is a completely different model).
-
-ARCHITECTURE PRESERVED
-──────────────────────
-PDF Upload → Streamlit → FastAPI → Inngest → load → chunk → embed → upsert
-→ query event → semantic search → GPT-4o-mini → Streamlit response
+Architecture:
+    PDF Upload -> Streamlit -> FastAPI -> Inngest -> load -> chunk -> embed -> upsert
+    -> query event -> semantic search -> LLM (Gemini or OpenAI) -> Streamlit response
 """
 
 import asyncio
@@ -62,15 +36,11 @@ from app.models.schemas import (
 from app.retrieval.vector_store import get_vector_store
 from app.utils.logging_config import configure_logging, get_logger
 
-# ── Bootstrap logging before anything else ─────────────────────────────────
 configure_logging(level=logging.INFO)
 logger = get_logger(__name__)
 
 settings = get_settings()
 
-# ── Inngest client ──────────────────────────────────────────────────────────
-# FIX B-01: app_id is read from settings — the SAME value is used in
-#            streamlit_app.py via the same settings module.
 inngest_client = inngest.Inngest(
     app_id=settings.inngest_app_id,
     logger=logging.getLogger("uvicorn"),
@@ -89,11 +59,11 @@ def _load_step(pdf_path: str, source_id: str) -> RAGChunkAndSrc:
         items = load_and_chunk_pdf_with_pages(pdf_path)
     except Exception as exc:
         logger.error("load_and_chunk_pdf failed for '%s': %s", pdf_path, exc)
-        raise  # Re-raise so Inngest marks the step as Failed and can retry.
+        raise
 
     chunks = [item["text"] for item in items if item["text"]]
     page_labels = [item["page_label"] for item in items if item["text"]]
-    logger.info("Step load-and-chunk: produced %d chunk(s)", len(chunks))
+    logger.info("Step load-and-chunk: produced %d chunk(s).", len(chunks))
     return RAGChunkAndSrc(chunks=chunks, source_id=source_id, page_labels=page_labels)
 
 
@@ -105,7 +75,7 @@ def _upsert_step(chunks_and_src: RAGChunkAndSrc) -> RAGUpsertResult:
 
     source_id = chunks_and_src.source_id or "unknown"
     logger.info(
-        "Step embed-and-upsert: embedding %d chunk(s) for source '%s'",
+        "Step embed-and-upsert: embedding %d chunk(s) for source '%s'.",
         len(chunks_and_src.chunks),
         source_id,
     )
@@ -186,6 +156,77 @@ async def _run_in_thread(fn, *args):
     return await asyncio.to_thread(fn, *args)
 
 
+def _sanitize_chat_history(raw_history: object) -> list[dict[str, str]]:
+    if not isinstance(raw_history, list):
+        return []
+    cleaned: list[dict[str, str]] = []
+    for msg in raw_history[-6:]:
+        if (
+            isinstance(msg, dict)
+            and msg.get("role") in ("user", "assistant")
+            and isinstance(msg.get("content"), str)
+            and msg["content"].strip()
+        ):
+            cleaned.append({"role": msg["role"], "content": msg["content"].strip()})
+    return cleaned
+
+
+def _build_prompts(
+    question: str,
+    contexts: list[str],
+    citations: list[SourceCitation] | None = None,
+) -> tuple[str, str]:
+    """Build the system and user prompts with inline citation guidance."""
+    if citations:
+        context_block = "\n\n".join(
+            f"[{c.index}] (source: {c.source_id}"
+            + (f", p.{c.page_label}" if c.page_label else "")
+            + f")\n{c.text}"
+            for c in citations
+        )
+    else:
+        context_block = "\n\n".join(
+            f"[{i + 1}] {chunk}" for i, chunk in enumerate(contexts)
+        )
+
+    system_prompt = (
+        "You are a precise, factual document assistant. "
+        "Answer ONLY using the provided context. "
+        "Never fabricate information."
+    )
+    user_prompt = (
+        "Use ONLY the following context passages to answer the question.\n\n"
+        f"Context:\n{context_block}\n\n"
+        f"Question: {question}\n\n"
+        "Instructions:\n"
+        "- Answer concisely and accurately using only the context above.\n"
+        "- Cite supporting passages inline using bracketed numbers like [1] or [2].\n"
+        "- If the answer is not present in the context, say exactly: "
+        "'I cannot find this information in the provided documents.'\n"
+        "- Do NOT invent information not found in the context."
+    )
+    return system_prompt, user_prompt
+
+
+def _gemini_answer_step(
+    question: str,
+    contexts: list[str],
+    citations: list[SourceCitation] | None = None,
+    chat_history: list[dict[str, str]] | None = None,
+) -> dict:
+    """Call Gemini to generate an answer. Returns dict for Inngest serialization."""
+    from app.llm.gemini_provider import generate_answer
+
+    system_prompt, user_prompt = _build_prompts(question, contexts, citations)
+    return {
+        "answer": generate_answer(
+            system_prompt,
+            user_prompt,
+            chat_history=chat_history,
+        )
+    }
+
+
 # ── Inngest functions ───────────────────────────────────────────────────────
 
 
@@ -231,7 +272,7 @@ async def rag_query_pdf_ai(ctx: inngest.Context) -> dict:
     source_ids: list[str] | None = (
         [str(s) for s in raw_source_ids if s] if isinstance(raw_source_ids, list) else None
     )
-    raw_history = ctx.event.data.get("chat_history") or []
+    chat_history = _sanitize_chat_history(ctx.event.data.get("chat_history"))
 
     found: RAGSearchResult = await ctx.step.run(
         "embed-and-search",
@@ -243,7 +284,6 @@ async def rag_query_pdf_ai(ctx: inngest.Context) -> dict:
         output_type=RAGSearchResult,
     )
 
-    # Short-circuit: no relevant context found → honest "don't know" answer.
     if not found.contexts:
         logger.warning("No relevant context found for question=%r", question)
         return RAGQueryResult(
@@ -256,73 +296,45 @@ async def rag_query_pdf_ai(ctx: inngest.Context) -> dict:
             citations=[],
         ).model_dump()
 
-    if found.citations:
-        context_block = "\n\n".join(
-            f"[{c.index}] (source: {c.source_id}"
-            + (f", p.{c.page_label}" if c.page_label else "")
-            + f")\n{c.text}"
-            for c in found.citations
-        )
-    else:
-        context_block = "\n\n".join(
-            f"[{i + 1}] {chunk}" for i, chunk in enumerate(found.contexts)
-        )
+    system_prompt, user_prompt = _build_prompts(question, found.contexts, found.citations)
 
-    user_content = (
-        "Use ONLY the following context passages to answer the question.\n\n"
-        f"Context:\n{context_block}\n\n"
-        f"Question: {question}\n\n"
-        "Instructions:\n"
-        "- Answer concisely and accurately using only the context above.\n"
-        "- Cite supporting passages inline using bracketed numbers like [1] or [2].\n"
-        "- If the answer is not present in the context, say exactly: "
-        "'I cannot find this information in the provided documents.'\n"
-        "- Do NOT invent information not found in the context."
-    )
-
-    messages: list[dict[str, str]] = [
-        {
-            "role": "system",
-            "content": (
-                "You are a precise, factual document assistant. "
-                "Answer ONLY using the provided context. "
-                "Never fabricate information."
-            ),
-        }
-    ]
-    if isinstance(raw_history, list):
-        for msg in raw_history[-6:]:
-            if (
-                isinstance(msg, dict)
-                and msg.get("role") in ("user", "assistant")
-                and isinstance(msg.get("content"), str)
-                and msg["content"].strip()
-            ):
-                messages.append({"role": msg["role"], "content": msg["content"].strip()})
-    messages.append({"role": "user", "content": user_content})
-
-    adapter = ai.openai.Adapter(
-        auth_key=settings.openai_api_key,
-        model=settings.openai_llm_model,
-    )
-
-    try:
-        res = await ctx.step.ai.infer(
+    if settings.llm_provider == "gemini":
+        result = await ctx.step.run(
             "llm-answer",
-            adapter=adapter,
-            body={
-                "max_tokens": 1024,
-                "temperature": 0.1,
-                "messages": messages,
-            },
+            _run_in_thread,
+            _gemini_answer_step,
+            question,
+            found.contexts,
+            found.citations,
+            chat_history,
         )
-    except Exception as exc:
-        logger.error("LLM inference failed: %s", exc)
-        raise
+        answer: str = result["answer"]
+    else:
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": system_prompt},
+            *chat_history,
+            {"role": "user", "content": user_prompt},
+        ]
+        adapter = ai.openai.Adapter(
+            auth_key=settings.openai_api_key,
+            model=settings.openai_llm_model,
+        )
+        try:
+            res = await ctx.step.ai.infer(
+                "llm-answer",
+                adapter=adapter,
+                body={
+                    "max_tokens": 1024,
+                    "temperature": 0.1,
+                    "messages": messages,
+                },
+            )
+        except Exception as exc:
+            logger.error("OpenAI LLM inference failed: %s", exc)
+            raise
+        answer = res["choices"][0]["message"]["content"].strip()
 
-    answer: str = res["choices"][0]["message"]["content"].strip()
     logger.info("rag_query_pdf_ai complete: answer length=%d chars.", len(answer))
-
     return RAGQueryResult(
         answer=answer,
         sources=found.sources,
@@ -337,9 +349,13 @@ async def rag_query_pdf_ai(ctx: inngest.Context) -> dict:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info(
-        "RAG app starting — embed_model=%s, embed_dim=%d, qdrant=%s, collection=%s",
-        settings.openai_embed_model,
-        settings.openai_embed_dim,
+        "RAG app starting — embed_provider=%s, embed_model=%s, embed_dim=%d, "
+        "llm_provider=%s, llm_model=%s, qdrant=%s, collection=%s",
+        settings.embed_provider,
+        settings.active_embed_model,
+        settings.active_embed_dim,
+        settings.llm_provider,
+        settings.active_llm_model,
         settings.qdrant_url,
         settings.qdrant_collection,
     )
@@ -354,7 +370,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="RAG API",
-    description="Production-grade Retrieval-Augmented Generation backend.",
+    description="Retrieval-Augmented Generation backend — FastAPI + Inngest + Qdrant.",
     version="0.2.0",
     lifespan=lifespan,
 )
@@ -380,10 +396,12 @@ async def health() -> JSONResponse:
     payload = {
         "status": "ok" if qdrant_ok else "degraded",
         "qdrant": qdrant_status,
-        "embed_model": settings.openai_embed_model,
-        "embed_dim": settings.openai_embed_dim,
+        "embed_provider": settings.embed_provider,
+        "embed_model": settings.active_embed_model,
+        "embed_dim": settings.active_embed_dim,
+        "llm_provider": settings.llm_provider,
+        "llm_model": settings.active_llm_model,
         "collection": settings.qdrant_collection,
-        "llm_model": settings.openai_llm_model,
     }
     return JSONResponse(
         status_code=status.HTTP_200_OK if qdrant_ok else status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -486,7 +504,6 @@ async def delete_document(source_id: str) -> dict:
     return {"status": "deleted", "source_id": clean_source}
 
 
-# Serve Inngest functions at /api/inngest
 inngest.fast_api.serve(
     app,
     inngest_client,

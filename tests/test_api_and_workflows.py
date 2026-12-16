@@ -6,6 +6,7 @@ from qdrant_client import QdrantClient
 
 import main
 from app.config.settings import Settings
+from app.llm import gemini_provider
 from app.models.schemas import RAGChunkAndSrc
 from app.retrieval.vector_store import QdrantStorage
 
@@ -15,6 +16,7 @@ def in_memory_store(monkeypatch):
     client = QdrantClient(":memory:")
     settings = Settings(
         _env_file=None,
+        embed_provider="openai",
         qdrant_collection="api_test_docs",
         openai_embed_dim=4,
         qdrant_score_threshold=0.0,
@@ -183,7 +185,7 @@ async def test_rag_query_pdf_ai_short_circuits_when_no_context(monkeypatch, in_m
 
 
 @pytest.mark.asyncio
-async def test_rag_query_pdf_ai_with_context_and_citations(monkeypatch, in_memory_store):
+async def test_rag_query_pdf_ai_with_openai_and_citations(monkeypatch, in_memory_store):
     in_memory_store.upsert(
         ids=["00000000-0000-0000-0000-000000000010"],
         vectors=[[1.0, 0.0, 0.0, 0.0]],
@@ -197,6 +199,7 @@ async def test_rag_query_pdf_ai_with_context_and_citations(monkeypatch, in_memor
         ],
     )
     monkeypatch.setattr(main, "embed_texts", lambda texts: [[1.0, 0.0, 0.0, 0.0]])
+    monkeypatch.setattr(main.settings, "llm_provider", "openai")
 
     async def fake_step_run(step_id, handler, *args, output_type=None):
         return await handler(*args)
@@ -234,6 +237,54 @@ async def test_rag_query_pdf_ai_with_context_and_citations(monkeypatch, in_memor
     # System + 2 history messages + current user prompt = 4 messages
     assert len(captured_body["messages"]) == 4
     assert "p.4" in captured_body["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_rag_query_pdf_ai_with_gemini_provider(monkeypatch, in_memory_store):
+    in_memory_store.upsert(
+        ids=["00000000-0000-0000-0000-000000000011"],
+        vectors=[[1.0, 0.0, 0.0, 0.0]],
+        payloads=[
+            {
+                "source_id": "gemini_guide.pdf",
+                "text": "Gemini 2.5 Flash is the default free LLM provider.",
+                "page_label": "2",
+                "chunk_index": 0,
+            }
+        ],
+    )
+    monkeypatch.setattr(main, "embed_texts", lambda texts: [[1.0, 0.0, 0.0, 0.0]])
+    monkeypatch.setattr(main.settings, "llm_provider", "gemini")
+
+    captured = {}
+
+    def fake_generate(system_prompt, user_prompt, chat_history=None):
+        captured["system_prompt"] = system_prompt
+        captured["user_prompt"] = user_prompt
+        captured["chat_history"] = chat_history
+        return "Gemini 2.5 Flash is the default [1]."
+
+    monkeypatch.setattr(gemini_provider, "generate_answer", fake_generate)
+
+    async def fake_step_run(step_id, handler, *args, output_type=None):
+        return await handler(*args)
+
+    ctx = SimpleNamespace(
+        event=SimpleNamespace(
+            data={
+                "question": "Which LLM is default?",
+                "top_k": 3,
+                "chat_history": [{"role": "user", "content": "Tell me about LLMs"}],
+            }
+        ),
+        step=SimpleNamespace(run=fake_step_run),
+    )
+
+    result = await main.rag_query_pdf_ai._handler(ctx)
+    assert result["answer"] == "Gemini 2.5 Flash is the default [1]."
+    assert result["citations"][0]["source_id"] == "gemini_guide.pdf"
+    assert "p.2" in captured["user_prompt"]
+    assert captured["chat_history"] == [{"role": "user", "content": "Tell me about LLMs"}]
 
 
 @pytest.mark.asyncio

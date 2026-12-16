@@ -10,6 +10,7 @@ from app.retrieval.vector_store import QdrantStorage
 def _make_settings(**overrides) -> Settings:
     defaults = {
         "_env_file": None,
+        "embed_provider": "openai",
         "qdrant_collection": "test_docs",
         "openai_embed_dim": 4,
         "qdrant_score_threshold": 0.0,

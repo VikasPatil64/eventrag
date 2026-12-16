@@ -1,71 +1,72 @@
 # EventRAG – RAG Application
 
-A production-ready **Retrieval-Augmented Generation** app that lets you upload PDFs, chat with them, and get answers with citations. It’s built to be modular, observable, and easy to run locally.
+A production-ready, provider-agnostic **Retrieval-Augmented Generation** app that lets you upload PDFs, chat with them, and get grounded answers with source and page citations.
 
 ![Streamlit UI](https://img.shields.io/badge/frontend-Streamlit-red) ![FastAPI](https://img.shields.io/badge/backend-FastAPI-green) ![Inngest](https://img.shields.io/badge/workflow-Inngest-blue) ![Qdrant](https://img.shields.io/badge/vector%20db-Qdrant-purple)
 
 ---
 
-## What’s inside?
+## Features
 
-| Layer | Technology | Alternatives (if you’re on a budget) |
-|-------|------------|--------------------------------------|
-| Frontend | Streamlit | – |
-| Backend | FastAPI | – |
-| Workflow engine | Inngest (step‑based, retries, observability) | You can replace it with Celery or just call functions directly, but we like the visibility. |
-| Embeddings | OpenAI `text-embedding-3-large` | [sentence-transformers/all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) (local), or [Groq](https://groq.com) free API |
-| LLM | OpenAI `gpt-4o-mini` | [Ollama](https://ollama.com) (llama3, mistral), [Groq](https://groq.com) (llama3‑70b free tier), or [Mistral AI](https://mistral.ai) |
-| Vector DB | Qdrant | – |
-| PDF parsing | LlamaIndex PDFReader + SentenceSplitter | – |
-| Config | pydantic‑settings | – |
-
-> **No OpenAI credits?** No problem. The code is built with `Config` that you can point to local embeddings and a local LLM. See the [Environment Variables](#environment-variables) section for how to switch.
+- **Provider-agnostic embeddings & LLMs**: Run locally/free (`sentence-transformers/all-MiniLM-L6-v2` + Gemini 2.5 Flash) or with OpenAI (`text-embedding-3-large` + `gpt-4o-mini`).
+- **Event-driven workflows via Inngest**: Step-level retries, memoization, and observability (`load-and-chunk` → `embed-and-upsert`, `embed-and-search` → `llm-answer`).
+- **Page-level citations & document management**: Preserves cross-page context while tracking PDF page labels, supports `GET /documents`, `DELETE /documents/{source_id}`, `POST /ingest`, and per-document search filtering.
+- **Safety & reliability**: Batched OpenAI embeddings, Qdrant `query_points()` compatibility, zero-orphan re-ingestion, upload validation, and dimension-mismatch protection.
 
 ---
 
-## How it works (in plain English)
+## Tech Stack
 
-1. You upload a PDF via the Streamlit UI.
-2. Streamlit triggers an Inngest event `"rag/ingest-pdf"`.
-3. FastAPI picks it up and starts a **step‑based workflow**:
-   - **Step 1**: Parse the PDF, split it into overlapping chunks.
-   - **Step 2**: Embed each chunk (using your embedding model) and store the vectors + metadata in Qdrant.
-4. When you ask a question, Streamlit fires `"rag/query-pdf"`:
-   - **Step 1**: Embed your question and run a similarity search over Qdrant.
-   - **Step 2**: Feed the top‑matching chunks to the LLM to generate a final answer (with source citations).
-5. The answer appears in Streamlit, along with the chunks that were used.
-
-All steps are retried automatically if something fails (e.g. the embedding API goes down) – only the failed step is retried, not the whole workflow. Nice, right?
+| Layer | Technology | Options |
+|---|---|---|
+| Frontend | Streamlit | Multi-turn chat, PDF upload, document filter & citations |
+| Backend | FastAPI | `/ingest`, `/documents`, `/health`, `/api/inngest` |
+| Workflow engine | Inngest | Step-based retries & observability |
+| Embeddings | Local or OpenAI | `sentence-transformers/all-MiniLM-L6-v2` (384d) or `text-embedding-3-large` (1536d) |
+| LLM | Gemini or OpenAI | `gemini-2.5-flash` or `gpt-4o-mini` |
+| Vector DB | Qdrant | `query_points()` with `source_id` payload index |
+| PDF parsing | LlamaIndex | `PDFReader` + `SentenceSplitter` with page-span mapping |
+| Config | `pydantic-settings` | Single typed `Settings` source of truth |
 
 ---
 
-## Quick Start (get it running in 5 minutes)
+## How It Works
 
-### What you need
+1. Upload a PDF in Streamlit (or `POST /ingest`).
+2. FastAPI validates the PDF and fires Inngest event `"rag/ingest-pdf"`:
+   - **Step 1 (`load-and-chunk`)**: Extracts text across pages, chunks it, and maps each chunk back to its page label(s).
+   - **Step 2 (`embed-and-upsert`)**: Embeds chunks with the active provider, removes any stale vectors for that `source_id`, and upserts to Qdrant.
+3. Ask a question in the chat UI (firing `"rag/query-pdf"`):
+   - **Step 1 (`embed-and-search`)**: Embeds the question and runs filtered `query_points()` against Qdrant using `QDRANT_SCORE_THRESHOLD`.
+   - **Step 2 (`llm-answer`)**: Sends numbered context citations and recent chat history to Gemini or OpenAI, returning the answer and citation metadata.
+
+---
+
+## Quick Start
+
+### Prerequisites
 
 - Python 3.11+
 - [Docker Desktop](https://www.docker.com/products/docker-desktop/) (for Qdrant)
-- [Inngest Dev Server](https://www.inngest.com/docs/local-development) – we use `npx` to run it
-- An API key for your chosen LLM/embedding provider (or a local model)
+- [Inngest Dev Server](https://www.inngest.com/docs/local-development) (`npx`)
+- A `GEMINI_API_KEY` from [Google AI Studio](https://aistudio.google.com/app/apikey) or an `OPENAI_API_KEY`
 
-### 1. Clone and prepare
+### 1. Clone and configure
 
 ```bash
 git clone https://github.com/VikasPatil64/eventrag
 cd eventrag
 cp .env.example .env
-# Edit .env – at minimum, fill in your provider keys (if using OpenAI, set OPENAI_API_KEY)
+# Edit .env and set GEMINI_API_KEY (or switch EMBED_PROVIDER/LLM_PROVIDER to openai)
 ```
 
 ### 2. Install dependencies
 
-We use `uv` (fast Python package manager), but you can also use `pip`:
-
 ```bash
-uv sync          # or: pip install -e .
+uv sync --extra dev
 ```
 
-### 3. Fire up Qdrant
+### 3. Start Qdrant
 
 ```bash
 docker compose up qdrant -d
@@ -79,15 +80,15 @@ Qdrant dashboard: http://localhost:6333/dashboard
 npx inngest-cli@latest dev -u http://localhost:8000/api/inngest
 ```
 
-You'll see the UI at http://localhost:8288 – handy for watching your workflows run.
+Inngest UI: http://localhost:8288
 
-### 5. Run the FastAPI backend
+### 5. Start the FastAPI backend
 
 ```bash
 uvicorn main:app --reload --port 8000
 ```
 
-Check it's alive: http://localhost:8000/health
+Health check: http://localhost:8000/health
 
 ### 6. Launch the Streamlit frontend
 
@@ -95,103 +96,61 @@ Check it's alive: http://localhost:8000/health
 streamlit run streamlit_app.py
 ```
 
-Open http://localhost:8501 and start uploading PDFs!
+Open http://localhost:8501.
 
 ---
 
-## Project Structure (what goes where)
+## Project Structure
 
 ```
 eventrag/
 ├── app/
 │   ├── config/
-│   │   └── settings.py          # All configuration via pydantic-settings (single source of truth)
+│   │   └── settings.py          # Typed configuration via pydantic-settings
 │   ├── ingestion/
-│   │   ├── pdf_parser.py        # Loads PDF, splits into chunks
-│   │   └── embedder.py          # Embedding logic (easily swappable)
+│   │   ├── pdf_parser.py        # PDF loading, chunking, and page mapping
+│   │   ├── embedder.py          # Provider dispatcher (local | openai)
+│   │   └── local_embedder.py    # sentence-transformers local embeddings
+│   ├── llm/
+│   │   └── gemini_provider.py   # Google Gemini LLM provider
 │   ├── models/
-│   │   └── schemas.py           # Pydantic models shared between API, DB, and UI
+│   │   └── schemas.py           # Shared Pydantic models
 │   ├── retrieval/
-│   │   └── vector_store.py      # Qdrant client (singleton, with connection handling)
+│   │   └── vector_store.py      # Qdrant wrapper (query_points, filtering, cleanup)
 │   └── utils/
 │       └── logging_config.py    # Structured logging setup
-├── main.py                      # FastAPI app + Inngest function definitions
-├── streamlit_app.py             # Streamlit UI
+├── tests/                       # Unit & integration test suite
+├── main.py                      # FastAPI endpoints + Inngest workflows
+├── streamlit_app.py             # Streamlit chat UI
 ├── docker-compose.yml           # Qdrant service definition
-├── .env.example                 # Environment template (never commit .env)
-└── pyproject.toml               # Dependencies and project metadata
+├── .env.example                 # Environment template
+└── pyproject.toml               # Dependencies and pytest config
 ```
 
 ---
 
 ## Environment Variables
 
-The `.env.example` file lists everything you can tweak. Here are the most important ones:
+See [`.env.example`](.env.example) for all options:
 
 | Variable | Default | Description |
-|----------|---------|-------------|
-| `OPENAI_API_KEY` | – | Your OpenAI key (required if using OpenAI). |
-| `OPENAI_EMBED_MODEL` | `text-embedding-3-large` | Change to `sentence-transformers/all-MiniLM-L6-v2` or any local model (but you'll need to implement the embedding logic). |
-| `OPENAI_EMBED_DIM` | `1536` | Must match the chosen model's output dimension. |
-| `OPENAI_LLM_MODEL` | `gpt-4o-mini` | Swap for `ollama/llama3` or `groq/llama3-70b` if you adapt the LLM call. |
-| `QDRANT_URL` | `http://localhost:6333` | Qdrant endpoint. |
-| `QDRANT_COLLECTION` | `docs` | Collection name inside Qdrant. |
-| `QDRANT_SCORE_THRESHOLD` | `0.3` | Minimum similarity score; lower values return more (but maybe irrelevant) chunks. |
-| `INNGEST_APP_ID` | `rag-app` | Must match what Inngest expects. |
-| `CHUNK_SIZE` | `1024` | Characters per chunk. |
-| `CHUNK_OVERLAP` | `200` | Overlap between consecutive chunks. |
-| `DEFAULT_TOP_K` | `5` | Number of chunks retrieved per query. |
+|---|---|---|
+| `EMBED_PROVIDER` | `local` | `local` or `openai` |
+| `LLM_PROVIDER` | `gemini` | `gemini` or `openai` |
+| `GEMINI_API_KEY` | – | Required when `LLM_PROVIDER=gemini` |
+| `OPENAI_API_KEY` | – | Required when `EMBED_PROVIDER=openai` or `LLM_PROVIDER=openai` |
+| `QDRANT_URL` | `http://localhost:6333` | Qdrant instance URL |
+| `QDRANT_COLLECTION` | `docs` | Qdrant collection name |
+| `QDRANT_RECREATE_ON_DIM_MISMATCH` | `false` | Set `true` only when intentionally switching embedding dimensions (e.g. 384 vs 1536) |
+| `INNGEST_APP_ID` | `rag-app` | Must match across FastAPI and Streamlit |
+| `API_BASE_URL` | `http://localhost:8000` | Backend base URL used by Streamlit |
 
-**Switching to local/free models**:  
-- Set `OPENAI_EMBED_MODEL` to a local model name and change the embedding call in `app/ingestion/embedder.py` to use `sentence-transformers`.  
-- For the LLM, replace the `ctx.step.ai.infer` call in `main.py` with an HTTP call to Ollama or Groq.  
-We deliberately kept the embedding and LLM logic isolated, so it's easy to swap.
+> **Switching embedding providers**: Moving between `local` (384 dims) and `openai` (1536 dims) changes vector dimensions. Set `QDRANT_RECREATE_ON_DIM_MISMATCH=true` (or use a separate `QDRANT_COLLECTION`) and re-ingest your PDFs.
 
 ---
 
-## Why these choices? (Key design decisions)
-
-- **Inngest** – gives us step‑level retries, memoisation, and a beautiful UI. If the embedding API times out, only that step is retried – the PDF isn't reparsed. It also makes the whole flow auditable.
-- **Qdrant** – persistent, production‑grade vector DB. It supports payload indexing, filtering, and runs smoothly in Docker. We index `source_id` so that later we can filter by document.
-- **`text-embedding-3-large`** – we picked it for quality, but we **always** pass the `dimensions` parameter to the API so that the vector length matches what Qdrant expects – this solved a nasty mismatch bug.
-- **pydantic‑settings** – keeps config clean, typed, and environment‑aware.
-
----
-
-## Future Scope (what’s cooking)
-
-- **Multi‑document management** – list, delete, rename uploaded documents.
-- **Upload history** in the Streamlit sidebar so you can see past uploads.
-- **Conversation memory** – multi‑turn chat with context.
-- **Metadata filtering** – ask only about specific documents.
-- **Page‑level citations** with source text display.
-- **Dedicated `/upload` endpoint** (so you can upload without Streamlit).
-- **Hybrid search** (BM25 + dense vectors) for better recall.
-- **Cross‑encoder reranking** to improve the final answer quality.
-- **Streaming LLM responses** (SSE) for a better UX.
-- **RAG evaluation** with RAGAS (faithfulness, relevancy) to measure performance.
-- **Prometheus metrics** + Grafana dashboard for monitoring.
-- **Redis query cache** to speed up repeated questions.
-
----
-
-## Development (tests, formatting, linting)
+## Development
 
 ```bash
-# Run tests (once we write some)
 pytest tests/ -v
-
-# Format code
-ruff format .
-
-# Lint
-ruff check .
 ```
-
----
-
-## Final words
-
-This app handles the common RAG pitfalls (dimension mismatches, async issues, retries) so you can focus on retrieval quality or building a slick UI. Open an issue if you get stuck 
-
-Happy building! 🚀

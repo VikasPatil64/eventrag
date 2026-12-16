@@ -1,8 +1,5 @@
 """
-Shared data models used across the ingestion and retrieval pipeline.
-
-These models are passed between different steps of the RAG workflow
-and keep the data structure consistent throughout the application.
+Shared Pydantic v2 data models used across the ingestion and retrieval pipeline.
 """
 
 from typing import Optional
@@ -54,10 +51,7 @@ class RAGSearchResult(pydantic.BaseModel):
 
 
 class RAGQueryResult(pydantic.BaseModel):
-    """
-    Final response returned to the user after retrieval
-    and answer generation.
-    """
+    """Final response returned to the user after retrieval and answer generation."""
 
     answer: str
     sources: list[str]

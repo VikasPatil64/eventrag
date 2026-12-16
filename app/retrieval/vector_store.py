@@ -1,25 +1,9 @@
 """
-Qdrant vector store wrapper.
+Qdrant vector store — singleton wrapper around QdrantClient.
 
-FIX B-05: QdrantStorage is now a module-level singleton via get_vector_store().
-          The original code called QdrantStorage() on every upsert and search,
-          opening a new TCP connection each time — connection pool exhaustion
-          under any concurrency.
-
-FIX B-08: URL, collection, and dimensions are read from Settings (env-
-          configurable) instead of being hardcoded.
-
-FIX B-12: search() now accepts and applies a score_threshold so semantically
-          irrelevant chunks are not returned to the LLM (prevents hallucination
-          from off-topic context).
-
-ADDED:    _ensure_collection() checks that an *existing* collection has the
-          correct vector dimensions; if not, it recreates it with the right
-          dimensions.  This prevents silent upsert failures when you change
-          the embed model.
-
-ADDED:    Payload index on source_id for fast per-document filtered search
-          (needed for V2 multi-document support).
+Creates the collection on first run and recreates it automatically if the
+embedding dimension changes (e.g. switching from OpenAI 1536 to local 384).
+All existing vectors are lost on recreation — re-ingest after switching providers.
 """
 
 from functools import lru_cache
@@ -48,7 +32,7 @@ class QdrantStorage:
 
     def __init__(self, settings: Settings, client: QdrantClient | None = None) -> None:
         self.collection = settings.qdrant_collection
-        self.dim = settings.openai_embed_dim
+        self.dim = settings.active_embed_dim
         self.score_threshold = settings.qdrant_score_threshold
         self.recreate_on_dim_mismatch = settings.qdrant_recreate_on_dim_mismatch
 
@@ -85,7 +69,7 @@ class QdrantStorage:
                     raise ValueError(
                         f"Collection '{self.collection}' has dim={existing_dim}, "
                         f"but settings require dim={self.dim}. "
-                        "Update OPENAI_EMBED_DIM or set "
+                        "Update OPENAI_EMBED_DIM / LOCAL_EMBED_DIM or set "
                         "QDRANT_RECREATE_ON_DIM_MISMATCH=true to recreate."
                     )
             else:
@@ -228,14 +212,12 @@ class QdrantStorage:
             limit=top_k,
             score_threshold=threshold,
         )
-        results = response.points
-
         contexts: list[str] = []
         sources: list[str] = []
         seen_sources: set[str] = set()
         citations: list[dict] = []
 
-        for r in results:
+        for r in response.points:
             payload: dict = getattr(r, "payload", None) or {}
             text: str = payload.get("text", "")
             source: str = payload.get("source_id", "")
@@ -269,15 +251,7 @@ class QdrantStorage:
         }
 
 
-# ── Singleton accessor ──────────────────────────────────────────────────────
-
 @lru_cache(maxsize=1)
 def get_vector_store() -> QdrantStorage:
-    """
-    Return the singleton QdrantStorage instance.
-
-    FIX B-05: The original code called QdrantStorage() on every upsert and
-    search request, creating a new QdrantClient (TCP connection) each time.
-    lru_cache ensures the client is created exactly once.
-    """
+    """Return the singleton QdrantStorage instance."""
     return QdrantStorage(settings=get_settings())

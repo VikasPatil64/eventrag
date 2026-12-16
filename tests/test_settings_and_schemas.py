@@ -17,7 +17,12 @@ def test_settings_defaults(monkeypatch):
 
     s = Settings(_env_file=None)
     assert s.inngest_app_id == "rag-app"
+    assert s.embed_provider == "local"
+    assert s.llm_provider == "gemini"
     assert s.openai_embed_dim == 1536
+    assert s.local_embed_dim == 384
+    assert s.active_embed_dim == 384
+    assert s.active_llm_model == "gemini-2.5-flash"
     assert s.qdrant_recreate_on_dim_mismatch is False
     assert s.embed_batch_size == 64
     assert s.api_base_url == "http://localhost:8000"
