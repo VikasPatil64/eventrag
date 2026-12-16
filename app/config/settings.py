@@ -17,6 +17,10 @@ class Settings(BaseSettings):
     # ── Inngest ─────────────────────────────────────────────────────────────
     inngest_app_id: str = "rag-app"
     inngest_dev_server_url: str = "http://127.0.0.1:8288"
+    inngest_is_production: bool = False
+
+    # ── Backend API ────────────────────────────────────────────────────────
+    api_base_url: str = "http://localhost:8000"
 
     # ── Provider selection ──────────────────────────────────────────────────
     # embed_provider: "openai" | "local"
@@ -29,6 +33,7 @@ class Settings(BaseSettings):
     openai_embed_model: str = "text-embedding-3-large"
     openai_embed_dim: int = 1536
     openai_llm_model: str = "gpt-4o-mini"
+    embed_batch_size: int = 64
 
     # ── Local embeddings (sentence-transformers) ────────────────────────────
     local_embed_model: str = "sentence-transformers/all-MiniLM-L6-v2"
@@ -42,9 +47,12 @@ class Settings(BaseSettings):
     qdrant_url: str = "http://localhost:6333"
     qdrant_collection: str = "docs"
     qdrant_score_threshold: float = 0.3
+    # Safety guard: never drop existing vectors silently on dim mismatch unless enabled.
+    qdrant_recreate_on_dim_mismatch: bool = False
 
     # ── Upload ──────────────────────────────────────────────────────────────
     upload_dir: str = "uploads"
+    max_upload_size_mb: int = 50
 
     # ── Chunking ────────────────────────────────────────────────────────────
     chunk_size: int = 1024

@@ -15,16 +15,26 @@ _client = None
 
 def _get_client():
     global _client
+    settings = get_settings()
+    api_key = settings.gemini_api_key.strip()
+    if not api_key or api_key == "your-gemini-api-key-here":
+        raise ValueError(
+            "GEMINI_API_KEY is missing or still set to the placeholder value. "
+            "Set a valid GEMINI_API_KEY in your .env file."
+        )
     if _client is None:
         from google import genai
 
-        settings = get_settings()
-        _client = genai.Client(api_key=settings.gemini_api_key)
+        _client = genai.Client(api_key=api_key)
         logger.debug("Gemini client initialised (model=%s).", settings.gemini_llm_model)
     return _client
 
 
-def generate_answer(system_prompt: str, user_prompt: str) -> str:
+def generate_answer(
+    system_prompt: str,
+    user_prompt: str,
+    chat_history: list[dict[str, str]] | None = None,
+) -> str:
     """
     Call Gemini and return the answer string.
 
@@ -35,11 +45,18 @@ def generate_answer(system_prompt: str, user_prompt: str) -> str:
     settings = get_settings()
     client = _get_client()
 
+    contents = user_prompt
+    if chat_history:
+        turns = "\n".join(
+            f"{m['role'].capitalize()}: {m['content']}" for m in chat_history[-6:]
+        )
+        contents = f"Recent conversation:\n{turns}\n\n{user_prompt}"
+
     logger.info("Calling Gemini %s for answer generation.", settings.gemini_llm_model)
     try:
         response = client.models.generate_content(
             model=settings.gemini_llm_model,
-            contents=user_prompt,
+            contents=contents,
             config=types.GenerateContentConfig(
                 system_instruction=system_prompt,
                 temperature=0.1,
@@ -50,6 +67,6 @@ def generate_answer(system_prompt: str, user_prompt: str) -> str:
         logger.error("Gemini inference failed: %s", exc)
         raise
 
-    answer = response.text.strip()
+    answer = (response.text or "").strip()
     logger.info("Gemini answer received (%d chars).", len(answer))
     return answer
