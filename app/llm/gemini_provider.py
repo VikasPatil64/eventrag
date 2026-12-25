@@ -5,12 +5,15 @@ Called from main.py when LLM_PROVIDER=gemini, inside a ctx.step.run() block
 so Inngest still provides step-level retry and memoisation.
 """
 
+import threading
+
 from app.config.settings import get_settings
 from app.utils.logging_config import get_logger
 
 logger = get_logger(__name__)
 
 _client = None
+_client_lock = threading.Lock()
 
 
 def _get_client():
@@ -23,10 +26,15 @@ def _get_client():
             "Set a valid GEMINI_API_KEY in your .env file."
         )
     if _client is None:
-        from google import genai
+        with _client_lock:
+            if _client is None:
+                from google import genai
 
-        _client = genai.Client(api_key=api_key)
-        logger.debug("Gemini client initialised (model=%s).", settings.gemini_llm_model)
+                _client = genai.Client(api_key=api_key)
+                logger.debug(
+                    "Gemini client initialised (model=%s).",
+                    settings.gemini_llm_model,
+                )
     return _client
 
 

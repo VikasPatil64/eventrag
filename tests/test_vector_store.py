@@ -66,6 +66,26 @@ def test_qdrant_upsert_search_filter_and_delete():
     assert store.list_sources() == [{"source_id": "beta.pdf", "chunk_count": 1}]
 
 
+def test_qdrant_delete_by_source_except_version():
+    client = QdrantClient(":memory:")
+    store = QdrantStorage(settings=_make_settings(), client=client)
+
+    store.upsert(
+        ids=[str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())],
+        vectors=[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        payloads=[
+            {"source_id": "doc.pdf", "text": "legacy no version"},
+            {"source_id": "doc.pdf", "doc_version": "v1", "text": "old v1"},
+            {"source_id": "doc.pdf", "doc_version": "v2", "text": "new v2"},
+        ],
+    )
+
+    store.delete_by_source_except_version("doc.pdf", "v2")
+    assert store.list_sources() == [{"source_id": "doc.pdf", "chunk_count": 1}]
+    res = store.search(query_vector=[0.0, 0.0, 1.0, 0.0], top_k=5, score_threshold=0.0)
+    assert res["contexts"] == ["new v2"]
+
+
 def test_qdrant_dim_mismatch_raises_by_default_and_recreates_when_enabled():
     client = QdrantClient(":memory:")
     QdrantStorage(settings=_make_settings(openai_embed_dim=4), client=client)

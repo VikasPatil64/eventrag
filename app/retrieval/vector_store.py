@@ -40,11 +40,14 @@ class QdrantStorage:
             self.client = client
         else:
             logger.info("Connecting to Qdrant at %s", settings.qdrant_url)
-            self.client = QdrantClient(
-                url=settings.qdrant_url,
-                timeout=10,
-                check_compatibility=False,
-            )
+            client_kwargs: dict = {
+                "url": settings.qdrant_url,
+                "timeout": 10,
+                "check_compatibility": False,
+            }
+            if settings.qdrant_api_key.strip():
+                client_kwargs["api_key"] = settings.qdrant_api_key.strip()
+            self.client = QdrantClient(**client_kwargs)
         self._ensure_collection()
 
     # ── Collection management ───────────────────────────────────────────────
@@ -147,6 +150,33 @@ class QdrantStorage:
             "Deleted points for source_id='%s' from collection '%s'.",
             source_id,
             self.collection,
+        )
+
+    def delete_by_source_except_version(self, source_id: str, keep_version: str) -> None:
+        """Delete all points for *source_id* whose ``doc_version`` != *keep_version*."""
+        self.client.delete(
+            collection_name=self.collection,
+            points_selector=FilterSelector(
+                filter=Filter(
+                    must=[
+                        FieldCondition(
+                            key="source_id",
+                            match=MatchValue(value=source_id),
+                        )
+                    ],
+                    must_not=[
+                        FieldCondition(
+                            key="doc_version",
+                            match=MatchValue(value=keep_version),
+                        )
+                    ],
+                )
+            ),
+        )
+        logger.info(
+            "Pruned stale versions for source_id='%s' (kept doc_version='%s').",
+            source_id,
+            keep_version,
         )
 
     # ── Read ────────────────────────────────────────────────────────────────

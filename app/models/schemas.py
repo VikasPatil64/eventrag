@@ -57,6 +57,16 @@ class RAGQueryResult(pydantic.BaseModel):
     sources: list[str]
     num_contexts: int
     citations: list[SourceCitation] = pydantic.Field(default_factory=list)
+    cached: bool = False
+
+
+class QueryRequest(pydantic.BaseModel):
+    """Request payload for POST /query."""
+
+    question: str = pydantic.Field(min_length=1, max_length=4000)
+    top_k: Optional[int] = pydantic.Field(default=None, ge=1, le=20)
+    source_ids: Optional[list[str]] = None
+    chat_history: list[dict[str, str]] = pydantic.Field(default_factory=list)
 
 
 class DocumentInfo(pydantic.BaseModel):
@@ -71,3 +81,18 @@ class DocumentListResponse(pydantic.BaseModel):
 
     documents: list[DocumentInfo]
     total_chunks: int
+
+
+class CacheStatsResponse(pydantic.BaseModel):
+    """Cache health and hit/miss statistics."""
+
+    enabled: bool
+    backend: str
+    corpus_version: int
+    hits: dict[str, int]
+    misses: dict[str, int]
+    total_hits: int
+    total_misses: int
+    hit_rate: float
+    multi_turn_bypasses: int
+    items: Optional[int] = None

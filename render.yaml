@@ -1,0 +1,64 @@
+# Render Blueprint — Free-tier cloud deployment for EventRAG
+# Pairs with free tiers of:
+#   - Qdrant Cloud (https://cloud.qdrant.io)
+#   - Inngest Cloud (https://app.inngest.com)
+#   - Upstash Redis (https://upstash.com) [optional — falls back to in-memory cache]
+#
+# NOTE: Render's free 512 MB tier cannot hold PyTorch/sentence-transformers in RAM.
+# The Dockerfile defaults to INSTALL_LOCAL_EMBED=false and EMBED_PROVIDER=openai below.
+
+services:
+  - type: web
+    name: eventrag-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    dockerCommand: sh -c "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"
+    envVars:
+      - key: EMBED_PROVIDER
+        value: openai
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: INNGEST_APP_ID
+        value: rag-app
+      - key: INNGEST_IS_PRODUCTION
+        value: "true"
+      - key: CACHE_ENABLED
+        value: "true"
+      - key: CACHE_BACKEND
+        value: auto
+      - key: QDRANT_COLLECTION
+        value: docs
+      - key: QDRANT_SCORE_THRESHOLD
+        value: "0.3"
+      - key: QDRANT_RECREATE_ON_DIM_MISMATCH
+        value: "false"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: QDRANT_URL
+        sync: false
+      - key: QDRANT_API_KEY
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: INNGEST_EVENT_KEY
+        sync: false
+      - key: INNGEST_SIGNING_KEY
+        sync: false
+
+  - type: web
+    name: eventrag-ui
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerCommand: sh -c "streamlit run streamlit_app.py --server.port=${PORT:-8501} --server.address=0.0.0.0 --server.headless=true"
+    envVars:
+      - key: EMBED_PROVIDER
+        value: openai
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: API_BASE_URL
+        sync: false

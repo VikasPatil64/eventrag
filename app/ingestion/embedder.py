@@ -3,6 +3,8 @@ Embedding service — dispatches to local (sentence-transformers) or OpenAI
 based on the EMBED_PROVIDER setting.
 """
 
+import threading
+
 from app.config.settings import get_settings
 from app.utils.logging_config import get_logger
 
@@ -10,6 +12,7 @@ logger = get_logger(__name__)
 
 # OpenAI client singleton — only instantiated when EMBED_PROVIDER=openai.
 _openai_client = None
+_client_lock = threading.Lock()
 
 
 def _get_openai_client():
@@ -22,10 +25,15 @@ def _get_openai_client():
             "Set a valid OPENAI_API_KEY in your .env file."
         )
     if _openai_client is None:
-        from openai import OpenAI
+        with _client_lock:
+            if _openai_client is None:
+                from openai import OpenAI
 
-        _openai_client = OpenAI(api_key=api_key)
-        logger.debug("OpenAI embed client initialised (model=%s).", settings.openai_embed_model)
+                _openai_client = OpenAI(api_key=api_key)
+                logger.debug(
+                    "OpenAI embed client initialised (model=%s).",
+                    settings.openai_embed_model,
+                )
     return _openai_client
 
 

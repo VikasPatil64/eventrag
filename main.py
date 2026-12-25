@@ -21,12 +21,15 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import JSONResponse
 from inngest.experimental import ai
 
+from app.cache import get_cache
 from app.config.settings import get_settings
 from app.ingestion.embedder import embed_texts
 from app.ingestion.pdf_parser import load_and_chunk_pdf_with_pages
 from app.models.schemas import (
+    CacheStatsResponse,
     DocumentInfo,
     DocumentListResponse,
+    QueryRequest,
     RAGChunkAndSrc,
     RAGQueryResult,
     RAGSearchResult,
@@ -41,12 +44,18 @@ logger = get_logger(__name__)
 
 settings = get_settings()
 
-inngest_client = inngest.Inngest(
-    app_id=settings.inngest_app_id,
-    logger=logging.getLogger("uvicorn"),
-    is_production=settings.inngest_is_production,
-    serializer=inngest.PydanticSerializer(),
-)
+_inngest_kwargs: dict = {
+    "app_id": settings.inngest_app_id,
+    "logger": logging.getLogger("uvicorn"),
+    "is_production": settings.inngest_is_production,
+    "serializer": inngest.PydanticSerializer(),
+}
+if settings.inngest_event_key.strip():
+    _inngest_kwargs["event_key"] = settings.inngest_event_key.strip()
+if settings.inngest_signing_key.strip():
+    _inngest_kwargs["signing_key"] = settings.inngest_signing_key.strip()
+
+inngest_client = inngest.Inngest(**_inngest_kwargs)
 
 
 # ── Step helper functions (defined at module scope — no closures) ───────────
@@ -86,14 +95,16 @@ def _upsert_step(chunks_and_src: RAGChunkAndSrc) -> RAGUpsertResult:
         logger.error("embed_texts failed: %s", exc)
         raise
 
+    doc_version = uuid.uuid4().hex
     ids = [
-        str(uuid.uuid5(uuid.NAMESPACE_URL, f"{source_id}:{i}"))
+        str(uuid.uuid5(uuid.NAMESPACE_URL, f"{source_id}:{doc_version}:{i}"))
         for i in range(len(chunks_and_src.chunks))
     ]
     page_labels = chunks_and_src.page_labels
     payloads = [
         {
             "source_id": source_id,
+            "doc_version": doc_version,
             "text": chunks_and_src.chunks[i],
             "chunk_index": i,
             "page_label": page_labels[i] if i < len(page_labels) else None,
@@ -103,15 +114,20 @@ def _upsert_step(chunks_and_src: RAGChunkAndSrc) -> RAGUpsertResult:
 
     try:
         store = get_vector_store()
-        # Remove prior vectors for this source_id so re-uploading a shorter PDF
-        # never leaves orphaned chunks from an older version.
-        store.delete_by_source(source_id)
+        # Atomic versioned replace: write the new version completely before pruning
+        # older versions so a failed upsert never wipes the existing document.
         store.upsert(ids, vecs, payloads)
+        store.delete_by_source_except_version(source_id, doc_version)
     except Exception as exc:
         logger.error("Qdrant upsert failed: %s", exc)
         raise
 
-    logger.info("Step embed-and-upsert: %d point(s) written to Qdrant.", len(ids))
+    get_cache().invalidate_corpus()
+    logger.info(
+        "Step embed-and-upsert: %d point(s) written to Qdrant (version=%s).",
+        len(ids),
+        doc_version,
+    )
     return RAGUpsertResult(ingested=len(ids), source_id=source_id)
 
 
@@ -120,7 +136,7 @@ def _search_step(
     top_k: int,
     source_ids: list[str] | None = None,
 ) -> RAGSearchResult:
-    """Step 1 of query: embed the question and search Qdrant."""
+    """Step 1 of query: embed the question (cached) and search Qdrant."""
     logger.info(
         "Step embed-and-search: question=%r top_k=%d source_ids=%s",
         question,
@@ -128,11 +144,17 @@ def _search_step(
         source_ids,
     )
 
-    try:
-        query_vec = embed_texts([question])[0]
-    except Exception as exc:
-        logger.error("Query embedding failed: %s", exc)
-        raise
+    cache = get_cache()
+    query_vec = cache.get_embedding(question, settings=settings)
+    if query_vec is None:
+        try:
+            query_vec = embed_texts([question])[0]
+        except Exception as exc:
+            logger.error("Query embedding failed: %s", exc)
+            raise
+        cache.set_embedding(question, query_vec, settings=settings)
+    else:
+        logger.info("Query embedding served from cache.")
 
     found = get_vector_store().search(
         query_vector=query_vec,
@@ -236,28 +258,41 @@ def _gemini_answer_step(
     retries=2,
 )
 async def rag_ingest_pdf(ctx: inngest.Context) -> dict:
+    event_id: str = getattr(ctx.event, "id", "") or ""
+    cache = get_cache()
+    if event_id:
+        cache.set_run_status(event_id, "Running")
+
     pdf_path: str = ctx.event.data["pdf_path"]
     source_id: str = ctx.event.data.get("source_id", Path(pdf_path).name)
 
-    chunks_and_src: RAGChunkAndSrc = await ctx.step.run(
-        "load-and-chunk",
-        _run_in_thread,
-        _load_step,
-        pdf_path,
-        source_id,
-        output_type=RAGChunkAndSrc,
-    )
+    try:
+        chunks_and_src: RAGChunkAndSrc = await ctx.step.run(
+            "load-and-chunk",
+            _run_in_thread,
+            _load_step,
+            pdf_path,
+            source_id,
+            output_type=RAGChunkAndSrc,
+        )
 
-    result: RAGUpsertResult = await ctx.step.run(
-        "embed-and-upsert",
-        _run_in_thread,
-        _upsert_step,
-        chunks_and_src,
-        output_type=RAGUpsertResult,
-    )
+        result: RAGUpsertResult = await ctx.step.run(
+            "embed-and-upsert",
+            _run_in_thread,
+            _upsert_step,
+            chunks_and_src,
+            output_type=RAGUpsertResult,
+        )
+    except Exception as exc:
+        if event_id:
+            cache.set_run_status(event_id, "Failed", error=str(exc))
+        raise
 
+    output = result.model_dump()
+    if event_id:
+        cache.set_run_status(event_id, "Completed", output=output)
     logger.info("rag_ingest_pdf complete: %d chunk(s) ingested.", result.ingested)
-    return result.model_dump()
+    return output
 
 
 @inngest_client.create_function(
@@ -266,6 +301,11 @@ async def rag_ingest_pdf(ctx: inngest.Context) -> dict:
     retries=1,
 )
 async def rag_query_pdf_ai(ctx: inngest.Context) -> dict:
+    event_id: str = getattr(ctx.event, "id", "") or ""
+    cache = get_cache()
+    if event_id:
+        cache.set_run_status(event_id, "Running")
+
     question: str = ctx.event.data["question"]
     top_k: int = max(1, min(20, int(ctx.event.data.get("top_k", settings.default_top_k))))
     raw_source_ids = ctx.event.data.get("source_ids")
@@ -274,73 +314,117 @@ async def rag_query_pdf_ai(ctx: inngest.Context) -> dict:
     )
     chat_history = _sanitize_chat_history(ctx.event.data.get("chat_history"))
 
-    found: RAGSearchResult = await ctx.step.run(
-        "embed-and-search",
-        _run_in_thread,
-        _search_step,
+    corpus_version = cache.get_corpus_version()
+    cached_result = cache.get_answer(
         question,
-        top_k,
-        source_ids,
-        output_type=RAGSearchResult,
+        top_k=top_k,
+        source_ids=source_ids,
+        chat_history=chat_history,
+        settings=settings,
+        corpus_version=corpus_version,
     )
+    if cached_result is not None:
+        logger.info("rag_query_pdf_ai served from cache for question=%r", question)
+        output = RAGQueryResult(**cached_result).model_dump()
+        if event_id:
+            cache.set_run_status(event_id, "Completed", output=output)
+        return output
 
-    if not found.contexts:
-        logger.warning("No relevant context found for question=%r", question)
-        return RAGQueryResult(
-            answer=(
-                "I could not find relevant information in the uploaded documents "
-                "for your question."
-            ),
-            sources=[],
-            num_contexts=0,
-            citations=[],
-        ).model_dump()
-
-    system_prompt, user_prompt = _build_prompts(question, found.contexts, found.citations)
-
-    if settings.llm_provider == "gemini":
-        result = await ctx.step.run(
-            "llm-answer",
+    try:
+        found: RAGSearchResult = await ctx.step.run(
+            "embed-and-search",
             _run_in_thread,
-            _gemini_answer_step,
+            _search_step,
             question,
-            found.contexts,
-            found.citations,
-            chat_history,
+            top_k,
+            source_ids,
+            output_type=RAGSearchResult,
         )
-        answer: str = result["answer"]
-    else:
-        messages: list[dict[str, str]] = [
-            {"role": "system", "content": system_prompt},
-            *chat_history,
-            {"role": "user", "content": user_prompt},
-        ]
-        adapter = ai.openai.Adapter(
-            auth_key=settings.openai_api_key,
-            model=settings.openai_llm_model,
-        )
-        try:
-            res = await ctx.step.ai.infer(
-                "llm-answer",
-                adapter=adapter,
-                body={
-                    "max_tokens": 1024,
-                    "temperature": 0.1,
-                    "messages": messages,
-                },
+
+        if not found.contexts:
+            logger.warning("No relevant context found for question=%r", question)
+            empty_result = RAGQueryResult(
+                answer=(
+                    "I could not find relevant information in the uploaded documents "
+                    "for your question."
+                ),
+                sources=[],
+                num_contexts=0,
+                citations=[],
+            ).model_dump()
+            cache.set_answer(
+                question,
+                empty_result,
+                top_k=top_k,
+                source_ids=source_ids,
+                chat_history=chat_history,
+                settings=settings,
+                corpus_version=corpus_version,
             )
-        except Exception as exc:
-            logger.error("OpenAI LLM inference failed: %s", exc)
-            raise
-        answer = res["choices"][0]["message"]["content"].strip()
+            if event_id:
+                cache.set_run_status(event_id, "Completed", output=empty_result)
+            return empty_result
+
+        if settings.llm_provider == "gemini":
+            result = await ctx.step.run(
+                "llm-answer",
+                _run_in_thread,
+                _gemini_answer_step,
+                question,
+                found.contexts,
+                found.citations,
+                chat_history,
+            )
+            answer: str = result["answer"]
+        else:
+            system_prompt, user_prompt = _build_prompts(question, found.contexts, found.citations)
+            messages: list[dict[str, str]] = [
+                {"role": "system", "content": system_prompt},
+                *chat_history,
+                {"role": "user", "content": user_prompt},
+            ]
+            adapter = ai.openai.Adapter(
+                auth_key=settings.openai_api_key,
+                model=settings.openai_llm_model,
+            )
+            try:
+                res = await ctx.step.ai.infer(
+                    "llm-answer",
+                    adapter=adapter,
+                    body={
+                        "max_tokens": 1024,
+                        "temperature": 0.1,
+                        "messages": messages,
+                    },
+                )
+            except Exception as exc:
+                logger.error("OpenAI LLM inference failed: %s", exc)
+                raise
+            answer = res["choices"][0]["message"]["content"].strip()
+    except Exception as exc:
+        if event_id:
+            cache.set_run_status(event_id, "Failed", error=str(exc))
+        raise
 
     logger.info("rag_query_pdf_ai complete: answer length=%d chars.", len(answer))
-    return RAGQueryResult(
+    query_result = RAGQueryResult(
         answer=answer,
         sources=found.sources,
         num_contexts=len(found.contexts),
         citations=found.citations,
     ).model_dump()
+    cache.set_answer(
+        question,
+        query_result,
+        top_k=top_k,
+        source_ids=source_ids,
+        chat_history=chat_history,
+        settings=settings,
+        corpus_version=corpus_version,
+    )
+    if event_id:
+        cache.set_run_status(event_id, "Completed", output=query_result)
+    return query_result
 
 
 # ── FastAPI application ─────────────────────────────────────────────────────
@@ -393,6 +477,7 @@ async def health() -> JSONResponse:
     except Exception as exc:
         qdrant_status = f"error: {exc or type(exc).__name__}"
 
+    cache = get_cache()
     payload = {
         "status": "ok" if qdrant_ok else "degraded",
         "qdrant": qdrant_status,
@@ -402,11 +487,84 @@ async def health() -> JSONResponse:
         "llm_provider": settings.llm_provider,
         "llm_model": settings.active_llm_model,
         "collection": settings.qdrant_collection,
+        "cache": {
+            "enabled": cache.enabled,
+            "backend": cache.backend_name,
+            "corpus_version": cache.get_corpus_version(),
+        },
     }
     return JSONResponse(
         status_code=status.HTTP_200_OK if qdrant_ok else status.HTTP_503_SERVICE_UNAVAILABLE,
         content=payload,
     )
+
+
+@app.post("/query", tags=["query"])
+async def query_documents(req: QueryRequest) -> JSONResponse:
+    """
+    Cache-first query endpoint.
+
+    - Single-turn cache hit: returns HTTP 200 with ``RAGQueryResult`` (``cached=True``),
+      skipping Inngest, Qdrant, and LLM inference completely.
+    - Cache miss (or multi-turn follow-up): enqueues ``rag/query-pdf`` via Inngest
+      and returns HTTP 202 with ``event_id``.
+    """
+    question = req.question.strip()
+    if not question:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Question cannot be empty.",
+        )
+
+    top_k = max(1, min(20, int(req.top_k if req.top_k is not None else settings.default_top_k)))
+    source_ids = [str(s) for s in req.source_ids if s] if req.source_ids else None
+    chat_history = _sanitize_chat_history(req.chat_history)
+
+    cache = get_cache()
+    cached = cache.get_answer(
+        question,
+        top_k=top_k,
+        source_ids=source_ids,
+        chat_history=chat_history,
+        settings=settings,
+    )
+    if cached is not None:
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content=RAGQueryResult(**cached).model_dump(),
+        )
+
+    event_data: dict = {"question": question, "top_k": top_k}
+    if source_ids:
+        event_data["source_ids"] = source_ids
+    if chat_history:
+        event_data["chat_history"] = chat_history
+
+    events = await inngest_client.send(
+        inngest.Event(
+            name="rag/query-pdf",
+            data=event_data,
+        )
+    )
+    event_id = events[0] if events else ""
+    if event_id:
+        cache.set_run_status(event_id, "Queued")
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={"status": "queued", "cached": False, "event_id": event_id},
+    )
+
+
+@app.get("/runs/{event_id}", tags=["ops"])
+async def get_run_status(event_id: str) -> dict:
+    """Return workflow run status and output (decouples clients from Inngest API)."""
+    state = get_cache().get_run_status(event_id)
+    if state is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Run '{event_id}' not found or expired.",
+        )
+    return state
 
 
 @app.post("/ingest", status_code=status.HTTP_202_ACCEPTED, tags=["documents"])
@@ -425,17 +583,27 @@ async def ingest_pdf(
             detail="Only .pdf files are supported.",
         )
 
-    content = await file.read()
     max_bytes = settings.max_upload_size_mb * 1024 * 1024
+    chunk_size = 1024 * 1024
+    chunks: list[bytes] = []
+    total_bytes = 0
+    while True:
+        chunk = await file.read(chunk_size)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"File exceeds max upload size of {settings.max_upload_size_mb} MB.",
+            )
+        chunks.append(chunk)
+
+    content = b"".join(chunks)
     if not content:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Uploaded file is empty.",
-        )
-    if len(content) > max_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail=f"File exceeds max upload size of {settings.max_upload_size_mb} MB.",
         )
     if not content.lstrip()[:5].startswith(b"%PDF-"):
         raise HTTPException(
@@ -461,6 +629,8 @@ async def ingest_pdf(
         )
     )
     event_id = events[0] if events else ""
+    if event_id:
+        get_cache().set_run_status(event_id, "Queued")
     return {
         "status": "queued",
         "event_id": event_id,
@@ -471,15 +641,21 @@ async def ingest_pdf(
 
 @app.get("/documents", response_model=DocumentListResponse, tags=["documents"])
 async def list_documents() -> DocumentListResponse:
-    """List all indexed documents and their chunk counts in Qdrant."""
-    try:
-        items = await asyncio.to_thread(get_vector_store().list_sources)
-    except Exception as exc:
-        logger.error("Failed to list documents: %s", exc)
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Vector store unavailable: {exc}",
-        ) from exc
+    """List all indexed documents and their chunk counts in Qdrant (cached)."""
+    cache = get_cache()
+    corpus_version = cache.get_corpus_version()
+    items = cache.get_documents(settings=settings, corpus_version=corpus_version)
+
+    if items is None:
+        try:
+            items = await asyncio.to_thread(get_vector_store().list_sources)
+        except Exception as exc:
+            logger.error("Failed to list documents: %s", exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Vector store unavailable: {exc}",
+            ) from exc
+        cache.set_documents(items, settings=settings, corpus_version=corpus_version)
 
     docs = [DocumentInfo(**item) for item in items]
     return DocumentListResponse(
@@ -490,7 +666,7 @@ async def list_documents() -> DocumentListResponse:
 
 @app.delete("/documents/{source_id}", tags=["documents"])
 async def delete_document(source_id: str) -> dict:
-    """Delete all vectors belonging to *source_id* from Qdrant."""
+    """Delete all vectors belonging to *source_id* from Qdrant and invalidate cache."""
     clean_source = Path(source_id).name
     try:
         await asyncio.to_thread(get_vector_store().delete_by_source, clean_source)
@@ -501,7 +677,32 @@ async def delete_document(source_id: str) -> dict:
             detail=f"Vector store unavailable: {exc}",
         ) from exc
 
+    get_cache().invalidate_corpus()
+
+    # Best-effort removal of the uploaded PDF file on disk.
+    if settings.upload_dir:
+        upload_dir = Path(settings.upload_dir).resolve()
+        candidate = (upload_dir / clean_source).resolve()
+        if candidate.parent == upload_dir and candidate.is_file():
+            try:
+                candidate.unlink()
+            except OSError as exc:
+                logger.warning("Could not remove uploaded file '%s': %s", candidate, exc)
+
     return {"status": "deleted", "source_id": clean_source}
+
+
+@app.get("/cache/stats", response_model=CacheStatsResponse, tags=["ops"])
+async def cache_stats() -> CacheStatsResponse:
+    """Return cache backend status, corpus version, and hit/miss statistics."""
+    return CacheStatsResponse(**get_cache().stats())
+
+
+@app.post("/cache/clear", tags=["ops"])
+async def clear_cache() -> dict:
+    """Clear cached answers, embeddings, and document listings."""
+    new_version = get_cache().clear()
+    return {"status": "cleared", "corpus_version": new_version}
 
 
 inngest.fast_api.serve(
