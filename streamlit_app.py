@@ -2,12 +2,10 @@
 Streamlit frontend for the EventRAG application.
 """
 
-import asyncio
-import threading
 import time
 from pathlib import Path
+from urllib.parse import quote
 
-import inngest
 import requests
 import streamlit as st
 from dotenv import load_dotenv
@@ -25,67 +23,6 @@ st.set_page_config(
     layout="centered",
     initial_sidebar_state="expanded",
 )
-
-
-# ── Inngest client (cached so one instance per Streamlit session) ───────────
-@st.cache_resource
-def _inngest_client() -> inngest.Inngest:
-    return inngest.Inngest(
-        app_id=settings.inngest_app_id,
-        is_production=settings.inngest_is_production,
-    )
-
-
-# ── Async event helpers ─────────────────────────────────────────────────────
-
-
-def _run_async(coro) -> object:
-    """
-    Run an async coroutine safely from Streamlit's synchronous context
-    using an isolated event loop in a daemon thread.
-    """
-    result_holder: list = []
-    error_holder: list = []
-
-    def _target():
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        try:
-            result_holder.append(loop.run_until_complete(coro))
-        except Exception as exc:
-            error_holder.append(exc)
-        finally:
-            loop.close()
-
-    t = threading.Thread(target=_target, daemon=True)
-    t.start()
-    t.join()
-
-    if error_holder:
-        raise error_holder[0]
-    return result_holder[0] if result_holder else None
-
-
-async def _send_query_event(
-    question: str,
-    top_k: int,
-    source_ids: list[str] | None = None,
-    chat_history: list[dict[str, str]] | None = None,
-) -> str:
-    client = _inngest_client()
-    payload: dict = {"question": question, "top_k": top_k}
-    if source_ids:
-        payload["source_ids"] = source_ids
-    if chat_history:
-        payload["chat_history"] = chat_history
-
-    events = await client.send(
-        inngest.Event(
-            name="rag/query-pdf",
-            data=payload,
-        )
-    )
-    return events[0] if events else ""
 
 
 # ── Backend API helpers ─────────────────────────────────────────────────────
@@ -110,6 +47,27 @@ def _upload_to_backend(filename: str, data: bytes) -> dict:
     return resp.json()
 
 
+def _submit_query(
+    question: str,
+    top_k: int,
+    source_ids: list[str] | None = None,
+    chat_history: list[dict[str, str]] | None = None,
+) -> tuple[int, dict]:
+    payload: dict = {"question": question, "top_k": top_k}
+    if source_ids:
+        payload["source_ids"] = source_ids
+    if chat_history:
+        payload["chat_history"] = chat_history
+
+    resp = requests.post(
+        f"{_api_base()}/query",
+        json=payload,
+        timeout=15,
+    )
+    resp.raise_for_status()
+    return resp.status_code, resp.json()
+
+
 def _fetch_documents() -> list[dict]:
     try:
         resp = requests.get(f"{_api_base()}/documents", timeout=5)
@@ -120,22 +78,35 @@ def _fetch_documents() -> list[dict]:
 
 
 def _delete_document(source_id: str) -> None:
-    resp = requests.delete(f"{_api_base()}/documents/{source_id}", timeout=10)
+    encoded = quote(source_id, safe="")
+    resp = requests.delete(f"{_api_base()}/documents/{encoded}", timeout=10)
     resp.raise_for_status()
 
 
-# ── Inngest run polling ─────────────────────────────────────────────────────
+def _fetch_cache_stats() -> dict | None:
+    try:
+        resp = requests.get(f"{_api_base()}/cache/stats", timeout=3)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception:
+        return None
 
 
-def _inngest_api_base() -> str:
-    return f"{settings.inngest_dev_server_url.rstrip('/')}/v1"
+def _clear_cache() -> None:
+    resp = requests.post(f"{_api_base()}/cache/clear", timeout=5)
+    resp.raise_for_status()
 
 
-def _fetch_runs(event_id: str) -> list[dict]:
-    url = f"{_inngest_api_base()}/events/{event_id}/runs"
+# ── Backend workflow run polling ────────────────────────────────────────────
+
+
+def _fetch_run_status(event_id: str) -> dict | None:
+    url = f"{_api_base()}/runs/{quote(event_id, safe='')}"
     resp = requests.get(url, timeout=10)
+    if resp.status_code == 404:
+        return None
     resp.raise_for_status()
-    return resp.json().get("data", [])
+    return resp.json()
 
 
 def _wait_for_run_output(
@@ -144,16 +115,15 @@ def _wait_for_run_output(
     poll_interval_s: float = 0.75,
 ) -> dict:
     """
-    Poll Inngest dev-server until the function run reaches a terminal state.
-    Inngest run statuses are: Running | Completed | Failed | Cancelled.
+    Poll FastAPI ``GET /runs/{event_id}`` until the workflow reaches a terminal state.
+    Works identically with Inngest Dev Server, Inngest Cloud, and self-hosted Inngest.
     """
     start = time.monotonic()
     last_status: str | None = None
 
     while True:
-        runs = _fetch_runs(event_id)
-        if runs:
-            run = runs[0]
+        run = _fetch_run_status(event_id)
+        if run:
             status: str = run.get("status", "")
             last_status = status or last_status
 
@@ -164,15 +134,12 @@ def _wait_for_run_output(
                 return raw_output
 
             if status in ("Failed", "Cancelled"):
-                raise RuntimeError(
-                    f"Inngest function run ended with status '{status}'. "
-                    f"Check the Inngest Dev Server UI at {settings.inngest_dev_server_url} "
-                    "for the full error trace."
-                )
+                detail = run.get("error") or "No error details recorded."
+                raise RuntimeError(f"Workflow run ended with status '{status}': {detail}")
 
         if time.monotonic() - start > timeout_s:
             raise TimeoutError(
-                f"Timed out after {timeout_s}s waiting for Inngest run "
+                f"Timed out after {timeout_s}s waiting for workflow run "
                 f"(event_id={event_id!r}, last_status={last_status!r}). "
                 f"Is the FastAPI server running at {_api_base()}?"
             )
@@ -227,6 +194,15 @@ with st.sidebar:
     st.caption(f"**Collection:** `{settings.qdrant_collection}`")
     st.caption(f"**Embed dim:** `{settings.active_embed_dim}`")
 
+    cache_info = _fetch_cache_stats()
+    if cache_info:
+        status_label = cache_info.get("backend", "off") if cache_info.get("enabled") else "disabled"
+        hit_pct = int(round(float(cache_info.get("hit_rate", 0.0)) * 100))
+        st.caption(
+            f"**Cache:** `{status_label}` · hit rate `{hit_pct}%` "
+            f"(v{cache_info.get('corpus_version', 1)})"
+        )
+
     col1, col2 = st.columns(2)
     if col1.button("🏥 Health"):
         try:
@@ -242,6 +218,14 @@ with st.sidebar:
     if col2.button("🧹 Clear chat"):
         st.session_state.messages = []
         st.rerun()
+
+    if st.button("♻️ Clear cache", use_container_width=True):
+        try:
+            _clear_cache()
+            st.toast("Cache cleared")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Clear cache failed: {exc}")
 
 
 # ── UI ──────────────────────────────────────────────────────────────────────
@@ -303,6 +287,8 @@ st.subheader("2️⃣  Ask a Question")
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.write(msg["content"])
+        if msg.get("cached"):
+            st.caption("⚡ Served from cache")
         if msg.get("citations"):
             with st.expander(f"📄 Citations ({len(msg['citations'])})"):
                 for c in msg["citations"]:
@@ -327,15 +313,17 @@ if question and question.strip():
     with st.chat_message("assistant"):
         with st.spinner("Searching knowledge base and generating answer…"):
             try:
-                event_id = _run_async(
-                    _send_query_event(
-                        clean_q,
-                        int(top_k),
-                        source_ids=selected_sources or None,
-                        chat_history=history_payload,
-                    )
+                status_code, body = _submit_query(
+                    clean_q,
+                    int(top_k),
+                    source_ids=selected_sources or None,
+                    chat_history=history_payload,
                 )
-                output = _wait_for_run_output(event_id)
+                if status_code == 200 and body.get("cached"):
+                    output = body
+                else:
+                    event_id = body.get("event_id", "")
+                    output = _wait_for_run_output(event_id)
             except TimeoutError as exc:
                 st.error(f"⏱️ Timeout: {exc}")
                 st.stop()
@@ -350,9 +338,11 @@ if question and question.strip():
         citations: list[dict] = output.get("citations", [])
         sources: list[str] = output.get("sources", [])
         num_contexts: int = output.get("num_contexts", 0)
+        is_cached: bool = bool(output.get("cached", False))
 
         st.write(answer or "*(No answer returned)*")
-        st.caption(f"Retrieved **{num_contexts}** context chunk(s) from Qdrant.")
+        cache_badge = " · ⚡ Served from cache" if is_cached else ""
+        st.caption(f"Retrieved **{num_contexts}** context chunk(s) from Qdrant.{cache_badge}")
 
         if citations:
             with st.expander(f"📄 Citations ({len(citations)})"):
@@ -371,5 +361,6 @@ if question and question.strip():
                 "role": "assistant",
                 "content": answer or "*(No answer returned)*",
                 "citations": citations,
+                "cached": is_cached,
             }
         )

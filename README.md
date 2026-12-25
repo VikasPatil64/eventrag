@@ -10,8 +10,9 @@ A production-ready, provider-agnostic **Retrieval-Augmented Generation** app tha
 
 - **Provider-agnostic embeddings & LLMs**: Run locally/free (`sentence-transformers/all-MiniLM-L6-v2` + Gemini 2.5 Flash) or with OpenAI (`text-embedding-3-large` + `gpt-4o-mini`).
 - **Event-driven workflows via Inngest**: Step-level retries, memoization, and observability (`load-and-chunk` → `embed-and-upsert`, `embed-and-search` → `llm-answer`).
-- **Page-level citations & document management**: Preserves cross-page context while tracking PDF page labels, supports `GET /documents`, `DELETE /documents/{source_id}`, `POST /ingest`, and per-document search filtering.
-- **Safety & reliability**: Batched OpenAI embeddings, Qdrant `query_points()` compatibility, zero-orphan re-ingestion, upload validation, and dimension-mismatch protection.
+- **Page-level citations & document management**: Preserves cross-page context while tracking PDF page labels, supports `GET /documents`, `DELETE /documents/{source_id}`, `POST /ingest`, `POST /query`, and per-document search filtering.
+- **Versioned caching layer**: Exact answer cache (single-turn, skips Inngest/Qdrant/LLM on hit), query embedding cache, and document-list cache with instant `corpus_version` invalidation on ingest/delete. Uses Redis when configured (`REDIS_URL`) or falls back cleanly to a bounded thread-safe in-memory LRU+TTL cache.
+- **Safety & reliability**: Atomic versioned re-ingestion (writes new chunks before pruning old versions), streaming upload size enforcement, thread-safe client singletons, batched OpenAI embeddings, Qdrant `query_points()` compatibility, `GET /cache/stats`, `POST /cache/clear`, and dimension-mismatch protection.
 
 ---
 
@@ -20,8 +21,9 @@ A production-ready, provider-agnostic **Retrieval-Augmented Generation** app tha
 | Layer | Technology | Options |
 |---|---|---|
 | Frontend | Streamlit | Multi-turn chat, PDF upload, document filter & citations |
-| Backend | FastAPI | `/ingest`, `/documents`, `/health`, `/api/inngest` |
+| Backend | FastAPI | `/query`, `/ingest`, `/documents`, `/cache/stats`, `/cache/clear`, `/health`, `/api/inngest` |
 | Workflow engine | Inngest | Step-based retries & observability |
+| Cache | Redis or in-memory | Exact answer, embedding, & document-list cache with `corpus_version` invalidation |
 | Embeddings | Local or OpenAI | `sentence-transformers/all-MiniLM-L6-v2` (384d) or `text-embedding-3-large` (1536d) |
 | LLM | Gemini or OpenAI | `gemini-2.5-flash` or `gpt-4o-mini` |
 | Vector DB | Qdrant | `query_points()` with `source_id` payload index |
